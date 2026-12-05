@@ -693,7 +693,7 @@ where
             }
         }
 
-        // Found in the order of their IDs; walked in the fixed order of the key, which is stable
+        // Found in the order of their IDs; walked in the fixed order of the key, by a stable sort
         // (ties keep the order of the IDs).
         to_redo_ordered.sort_by_cached_key(|ptr| redo_order_key(ptr.id()));
         for &ptr in to_redo_ordered.iter() {
@@ -730,7 +730,11 @@ where
 }
 
 /// The place of a deleted item in the walk that re-creates it on undo or redo: a fixed mix of its
-/// ID (the finalizer of splitmix64), the same in every process and on every platform.
+/// clock (splitmix64), the same in every process and on every platform.
+///
+/// Not of its client: client IDs are drawn at random, and two replicas that make the same edits
+/// under other client IDs should still re-create the items in the same order. Items of two
+/// clients with the same clock tie, and the stable sort keeps them in the order of their IDs.
 ///
 /// Not the order of the IDs themselves. When a whole parent is re-created, `ItemPtr::redo`
 /// searches from each item's old neighbours, left and right, for the nearest one already
@@ -740,9 +744,7 @@ where
 /// it was typed forward, the reverse when typed backward. A scrambled order keeps each search
 /// short, as the hash set's order did.
 fn redo_order_key(id: &ID) -> u64 {
-    // The 53-bit client, with the clock's low bits above it and its high bits mixed into it.
-    let mut x = id.client.get() ^ u64::from(id.clock).rotate_right(11);
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut x = u64::from(id.clock).wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
@@ -2393,37 +2395,49 @@ mod test {
         // redo that re-creates several items, in this process and in any other: the order the
         // re-created items take their clocks in depends on their IDs alone. Every document here
         // has its items at addresses of its own, as two processes would.
-        let mut first = None;
+        let (clocks, first) = recreate_items_once(1);
         for _ in 0..20 {
-            let encoded = recreate_items_once();
-            match &first {
-                None => first = Some(encoded),
-                Some(first) => assert_eq!(first, &encoded),
-            }
+            assert_eq!(recreate_items_once(1), (clocks.clone(), first.clone()));
+        }
+        // Nor does it depend on the client ID, which is drawn at random: the same edits under
+        // another one re-create the items in the same order.
+        for client in [2, 1 << 20, (1 << 53) - 1] {
+            assert_eq!(recreate_items_once(client).0, clocks);
         }
     }
 
-    /// The document's encoded state after an undo that re-creates 16 maps with an entry each, and
-    /// after a redo that re-creates them again.
-    fn recreate_items_once() -> [Vec<u8>; 2] {
+    /// After an undo that re-creates 16 maps with an entry each, and after a redo that re-creates
+    /// them again: the clocks of the maps in their order, and the document's encoded state.
+    fn recreate_items_once(client: u64) -> ([Vec<u32>; 2], [Vec<u8>; 2]) {
         const N: u32 = 16;
-        let doc = Doc::with_client_id(1);
+        let doc = Doc::with_client_id(client);
         let array = doc.get_or_insert_array("array");
         let mut mgr = UndoManager::new();
         mgr.expand_scope(&doc, &array);
-        // The maps are back in their order, each with its entry; the encoded state.
-        let state = |doc: &Doc| -> Vec<u8> {
+        // The maps are back in their order, each with its entry; their clocks and the encoded
+        // state.
+        let state = |doc: &Doc| -> (Vec<u32>, Vec<u8>) {
             let txn = doc.transact();
-            let entries: Vec<_> = array
-                .iter(&txn)
-                .map(|value| match value {
-                    Out::YMap(map) => map.get(&txn, "k"),
+            let mut clocks = Vec::new();
+            let mut entries = Vec::new();
+            for value in array.iter(&txn) {
+                match value {
+                    Out::YMap(map) => {
+                        match map.as_ref().id() {
+                            crate::branch::BranchID::Nested(id) => clocks.push(id.clock),
+                            id => panic!("not a nested map: {:?}", id),
+                        }
+                        entries.push(map.get(&txn, "k"));
+                    }
                     value => panic!("not a map: {:?}", value),
-                })
-                .collect();
+                }
+            }
             let expected: Vec<_> = (0..N).map(|i| Some(Out::from(i))).collect();
             assert_eq!(entries, expected);
-            txn.encode_state_as_update_v1(&StateVector::default())
+            (
+                clocks,
+                txn.encode_state_as_update_v1(&StateVector::default()),
+            )
         };
 
         // A step that inserts N maps, each an item of its own with an entry.
@@ -2446,6 +2460,7 @@ mod test {
         assert!(mgr.undo_blocking());
         assert_eq!(array.len(&doc.transact()), 0);
         assert!(mgr.redo_blocking());
-        [undone, state(&doc)]
+        let redone = state(&doc);
+        ([undone.0, redone.0], [undone.1, redone.1])
     }
 }
