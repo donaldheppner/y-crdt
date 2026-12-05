@@ -650,7 +650,13 @@ where
         undoing: bool,
         origin: Origin,
     ) -> bool {
+        // The items to re-create, for lookups (`ItemPtr::redo` asks whether a deleted parent is
+        // among them), and the same items in a list for the walk, in the order of
+        // `redo_order_key`. A walk over the set itself would follow its hash order, which differs
+        // between processes, and the re-created items would take their clocks in a different
+        // order each time: the same undo or redo would write different bytes.
         let mut to_redo = HashSet::<ItemPtr>::new();
+        let mut to_redo_ordered = Vec::<ItemPtr>::new();
         let mut to_delete = Vec::<ItemPtr>::new();
         let mut change_performed = false;
 
@@ -680,12 +686,17 @@ where
                     && !item.insertions.contains(ptr.id())
                 // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
                 {
-                    to_redo.insert(ptr);
+                    if to_redo.insert(ptr) {
+                        to_redo_ordered.push(ptr);
+                    }
                 }
             }
         }
 
-        for &ptr in to_redo.iter() {
+        // Found in the order of their IDs; walked in the fixed order of the key, which is stable
+        // (ties keep the order of the IDs).
+        to_redo_ordered.sort_by_cached_key(|ptr| redo_order_key(ptr.id()));
+        for &ptr in to_redo_ordered.iter() {
             let mut ptr = ptr;
             change_performed |= ptr
                 .redo(&mut txn, &to_redo, &item.insertions, stack, other)
@@ -716,6 +727,25 @@ where
             false
         }
     }
+}
+
+/// The place of a deleted item in the walk that re-creates it on undo or redo: a fixed mix of its
+/// ID (the finalizer of splitmix64), the same in every process and on every platform.
+///
+/// Not the order of the IDs themselves. When a whole parent is re-created, `ItemPtr::redo`
+/// searches from each item's old neighbours, left and right, for the nearest one already
+/// re-created into the new parent. Walking the items in the order they stand, or the reverse,
+/// makes one of the two searches cross every item not yet re-created, in time that grows with
+/// the square of their number; and the IDs of a text's items are in the order they stand when
+/// it was typed forward, the reverse when typed backward. A scrambled order keeps each search
+/// short, as the hash set's order did.
+fn redo_order_key(id: &ID) -> u64 {
+    // The 53-bit client, with the clock's low bits above it and its high bits mixed into it.
+    let mut x = id.client.get() ^ u64::from(id.clock).rotate_right(11);
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 impl<M: std::fmt::Debug> std::fmt::Debug for UndoManager<M> {
@@ -2355,5 +2385,67 @@ mod test {
 
         let offset = pos.get_offset(&doc.transact()).unwrap();
         assert_eq!(offset.index, 5, "Yjs resolves the same position to 5");
+    }
+
+    #[test]
+    fn undo_and_redo_recreate_items_in_a_fixed_order() {
+        // The same document, built the same way, must give the same bytes after an undo or a
+        // redo that re-creates several items, in this process and in any other: the order the
+        // re-created items take their clocks in depends on their IDs alone. Every document here
+        // has its items at addresses of its own, as two processes would.
+        let mut first = None;
+        for _ in 0..20 {
+            let encoded = recreate_items_once();
+            match &first {
+                None => first = Some(encoded),
+                Some(first) => assert_eq!(first, &encoded),
+            }
+        }
+    }
+
+    /// The document's encoded state after an undo that re-creates 16 maps with an entry each, and
+    /// after a redo that re-creates them again.
+    fn recreate_items_once() -> [Vec<u8>; 2] {
+        const N: u32 = 16;
+        let doc = Doc::with_client_id(1);
+        let array = doc.get_or_insert_array("array");
+        let mut mgr = UndoManager::new();
+        mgr.expand_scope(&doc, &array);
+        // The maps are back in their order, each with its entry; the encoded state.
+        let state = |doc: &Doc| -> Vec<u8> {
+            let txn = doc.transact();
+            let entries: Vec<_> = array
+                .iter(&txn)
+                .map(|value| match value {
+                    Out::YMap(map) => map.get(&txn, "k"),
+                    value => panic!("not a map: {:?}", value),
+                })
+                .collect();
+            let expected: Vec<_> = (0..N).map(|i| Some(Out::from(i))).collect();
+            assert_eq!(entries, expected);
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+
+        // A step that inserts N maps, each an item of its own with an entry.
+        {
+            let mut txn = doc.transact_mut();
+            for i in 0..N {
+                array.push_back(&mut txn, MapPrelim::from([("k", i)]));
+            }
+        }
+        mgr.reset();
+        // A step that removes them.
+        array.remove_range(&mut doc.transact_mut(), 0, N);
+        mgr.reset();
+        assert_eq!(array.len(&doc.transact()), 0);
+
+        // Undoing the removal re-creates the maps and their entries.
+        assert!(mgr.undo_blocking());
+        let undone = state(&doc);
+        // Undoing the insertion deletes the copies; redoing it re-creates them again.
+        assert!(mgr.undo_blocking());
+        assert_eq!(array.len(&doc.transact()), 0);
+        assert!(mgr.redo_blocking());
+        [undone, state(&doc)]
     }
 }
