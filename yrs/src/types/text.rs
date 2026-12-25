@@ -849,7 +849,7 @@ fn remove(txn: &mut TransactionMut, pos: &mut ItemPosition, len: u32) {
         );
     }
 
-    if let (Some(start), Some(start_attrs), Some(end_attrs)) =
+    if let (Some(start), Some(start_attrs), Some(curr_attrs)) =
         (start, start_attrs, pos.current_attrs.as_mut())
     {
         clean_format_gap(
@@ -857,7 +857,7 @@ fn remove(txn: &mut TransactionMut, pos: &mut ItemPosition, len: u32) {
             Some(start),
             pos.right,
             start_attrs.as_ref(),
-            end_attrs.as_mut(),
+            curr_attrs.as_mut(),
         );
     }
 }
@@ -1048,18 +1048,24 @@ fn insert_negated_attributes(
     }
 }
 
+/// Deletes the formats made redundant by a deletion of everything from `start` to `curr`, those
+/// between `curr` and the next content included. `curr_attrs` are the attributes at `curr`: they
+/// are left as the formats kept before `curr` make them, since a delta goes on from there and has
+/// yet to pass the ones after it.
 fn clean_format_gap(
     txn: &mut TransactionMut,
     mut start: Option<ItemPtr>,
-    mut end: Option<ItemPtr>,
+    curr: Option<ItemPtr>,
     start_attrs: &Attrs,
-    end_attrs: &mut Attrs,
+    curr_attrs: &mut Attrs,
 ) -> u32 {
+    let mut end = curr;
+    let mut end_attrs = std::mem::replace(curr_attrs, start_attrs.clone());
     while let Some(item) = end.as_deref() {
         match &item.content {
             ItemContent::String(_) | ItemContent::Embed(_) => break,
             ItemContent::Format(key, value) if !item.is_deleted() => {
-                update_current_attributes(end_attrs, key.as_ref(), value);
+                update_current_attributes(&mut end_attrs, key.as_ref(), value);
             }
             _ => {}
         }
@@ -1067,7 +1073,9 @@ fn clean_format_gap(
     }
 
     let mut cleanups = 0;
+    let mut reached_curr = false;
     while start != end {
+        reached_curr |= start == curr;
         if let Some(item) = start.as_deref() {
             let right = item.right.clone();
             if !item.is_deleted() {
@@ -1077,6 +1085,8 @@ fn clean_format_gap(
                     if e != value.as_ref() || s == value.as_ref() {
                         txn.delete(start.unwrap());
                         cleanups += 1;
+                    } else if !reached_curr {
+                        update_current_attributes(curr_attrs, key.as_ref(), value);
                     }
                 }
             }
@@ -3060,5 +3070,159 @@ mod test {
         }
         exchange_updates(&[&d1, &d2]);
         assert_eq!(t2.get_string(&d2.transact()), "\u{FFFD}XYa");
+    }
+
+    /// Applies `steps` to a fresh document of `init`: as one delta, and as a call each at its
+    /// index, `remove_range` for a deletion and `insert_with_attributes` for an insert. Returns
+    /// what each leaves, unit by unit: a mark that changes nothing splits a chunk of the diff.
+    fn delta_and_calls(
+        init: impl Fn(&TextRef, &mut TransactionMut),
+        steps: &[Delta<String>],
+    ) -> [Vec<(Out, Option<Box<Attrs>>)>; 2] {
+        [true, false].map(|as_delta| {
+            let doc = Doc::with_client_id(1);
+            let text = doc.get_or_insert_text("text");
+            let mut txn = doc.transact_mut();
+            init(&text, &mut txn);
+            if as_delta {
+                text.apply_delta(&mut txn, steps.to_vec());
+            } else {
+                let mut index = 0;
+                for step in steps {
+                    match step {
+                        Delta::Inserted(chunk, attrs) => {
+                            let attrs = attrs.as_deref().cloned().unwrap_or_default();
+                            text.insert_with_attributes(&mut txn, index, chunk, attrs);
+                            index += chunk.len() as u32;
+                        }
+                        Delta::Deleted(len) => text.remove_range(&mut txn, index, *len),
+                        Delta::Retain(len, _) => index += len,
+                    }
+                }
+            }
+            let mut units = Vec::new();
+            for Diff {
+                insert, attributes, ..
+            } in text.diff(&txn, YChange::identity)
+            {
+                if let Out::Any(Any::String(s)) = &insert {
+                    units.extend(
+                        s.chars()
+                            .map(|c| (c.to_string().into(), attributes.clone())),
+                    );
+                } else {
+                    units.push((insert, attributes));
+                }
+            }
+            units
+        })
+    }
+
+    #[test]
+    fn delta_deletion_leaves_formatting_ahead_of_it() {
+        let b = || Attrs::from([("b".into(), true.into())]);
+        let i = || Attrs::from([("i".into(), true.into())]);
+        let retain = |len| Delta::<String>::Retain(len, None);
+        let delete = |len| Delta::<String>::Deleted(len);
+        let insert = |s: &str, attrs: Option<Attrs>| Delta::Inserted(s.into(), attrs.map(Box::new));
+
+        // ab<b>cd</b>ef
+        let one = |text: &TextRef, txn: &mut TransactionMut| {
+            text.insert(txn, 0, "abcdef");
+            text.format(txn, 2, 2, b());
+        };
+        let [delta, calls] = delta_and_calls(one, &[retain(3), delete(1), delete(1)]);
+        let expected = vec![
+            ("a".into(), None),
+            ("b".into(), None),
+            ("c".into(), Some(Box::new(b()))),
+            ("f".into(), None),
+        ];
+        assert_eq!(calls, expected);
+        assert_eq!(delta, expected);
+
+        for steps in [
+            // nothing retained between the deletions
+            vec![retain(3), delete(1), retain(0), delete(1)],
+            vec![retain(3), delete(1), delete(1), delete(1)],
+            vec![retain(2), delete(1), delete(1), delete(1)],
+            // up to the opening mark, then past it
+            vec![retain(1), delete(1), delete(1)],
+            vec![retain(1), delete(1), delete(1), delete(1), delete(1)],
+            // both marks removed: what is inserted there is not formatted
+            vec![retain(2), delete(2), insert("X", None), delete(1)],
+            vec![retain(1), delete(4), insert("X", Some(b())), delete(1)],
+            // before the closing mark, still formatted
+            vec![retain(3), delete(1), insert("X", None), delete(1)],
+            vec![retain(3), delete(1), insert("X", Some(b())), delete(1)],
+        ] {
+            let [delta, calls] = delta_and_calls(one, &steps);
+            assert_eq!(delta, calls, "{steps:?}");
+        }
+
+        // ab<b>c<i>d</b>ef</i>gh
+        let two = |text: &TextRef, txn: &mut TransactionMut| {
+            text.insert(txn, 0, "abcdefgh");
+            text.format(txn, 2, 2, b());
+            text.format(txn, 3, 3, i());
+        };
+        // a<b>b[in]</b>[out]cd
+        let embeds = |text: &TextRef, txn: &mut TransactionMut| {
+            text.insert(txn, 0, "abcd");
+            text.insert_embed(txn, 2, Any::from("in"));
+            text.insert_embed(txn, 3, Any::from("out"));
+            text.format(txn, 1, 2, b());
+        };
+        for start in 0..4 {
+            for lens in [vec![1, 1], vec![1, 1, 1], vec![2, 1], vec![1, 2]] {
+                let mut steps = vec![retain(start)];
+                steps.extend(lens.into_iter().map(delete));
+                let [delta, calls] = delta_and_calls(two, &steps);
+                assert_eq!(delta, calls, "two keys: {steps:?}");
+                let [delta, calls] = delta_and_calls(embeds, &steps);
+                assert_eq!(delta, calls, "embeds: {steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn delta_leaves_what_a_call_for_each_step_leaves() {
+        for seed in 0..5_000 {
+            let init = |text: &TextRef, txn: &mut TransactionMut| {
+                let mut rng = Rng::with_seed(seed);
+                text.insert(txn, 0, "abcdefghijkl");
+                for _ in 0..rng.usize(0..5) {
+                    let start = rng.u32(0..11);
+                    let key = ["b", "i"][rng.usize(0..2)];
+                    let value =
+                        [Any::from("x"), Any::from("y"), Any::Null][rng.usize(0..3)].clone();
+                    let attrs = Attrs::from([(key.into(), value)]);
+                    text.format(txn, start, rng.u32(1..=12 - start), attrs);
+                }
+                for _ in 0..rng.usize(0..3) {
+                    text.remove_range(txn, rng.u32(0..8), 1);
+                }
+            };
+            let mut rng = Rng::with_seed(seed + 1_000_000);
+            let mut left = 10;
+            let mut steps: Vec<Delta<String>> = Vec::new();
+            while left > 0 {
+                let len = rng.u32(0..=left.min(3));
+                let step = rng.u32(0..5);
+                if step == 4 {
+                    let attrs = Attrs::from([("b".into(), "x".into())]);
+                    let attrs = rng.bool().then(|| Box::new(attrs));
+                    steps.push(Delta::Inserted("X".into(), attrs));
+                } else {
+                    steps.push(match step {
+                        0 | 1 => Delta::Retain(len, None),
+                        _ => Delta::Deleted(len),
+                    });
+                    left -= len;
+                }
+            }
+            let [delta, calls] = delta_and_calls(init, &steps);
+            assert_eq!(delta, calls, "seed {seed}: {steps:?}");
+        }
     }
 }
